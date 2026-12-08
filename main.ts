@@ -1,18 +1,19 @@
-// Sepak Tangkis League entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. The game is a top-down 5v5 kampung soccer match
-// with passing, shooting, stamina, AI teammates, and a full kickoff-to-full-time flow.
+// Sepak Tangkis League build entrypoint (Node 22, standard library only).
+// Copies game/ and screenshots/ to the output directory, generates 4 real
+// gameplay screenshots with headless Chromium (kickoff, play, goal, fulltime),
+// and writes dossier.json via the vendored make.fun library.
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Usage:
+//   MAKEFUN_OUTPUT_DIR=out node --experimental-strip-types main.ts
+// Serve locally for development: node serve.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, writeFileSync, statSync, readFileSync, unlinkSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { createReadStream } from 'node:fs';
+import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { buildDossier } from './vendor/makefun-game.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
 
@@ -21,6 +22,10 @@ const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+
+// Generate screenshots from the real game before copying them to output.
+await generateScreenshots();
+
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
 
@@ -42,20 +47,204 @@ try {
   );
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
-  // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
-  // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
 }
 
+// ---------------------------------------------------------------------------
+// Screenshot generation
+// ---------------------------------------------------------------------------
+
+async function generateScreenshots(): Promise<void> {
+  const shotsDir = join(here, 'screenshots');
+  mkdirSync(shotsDir, { recursive: true });
+
+  const chrome = findChrome();
+  if (!chrome) {
+    console.warn('main.ts: no headless Chromium found, keeping existing screenshots');
+    return;
+  }
+
+  const server = await serveGame(join(here, 'game'));
+  const base = `http://127.0.0.1:${server.port}/`;
+
+  const shots: Array<{ name: string; url: string; wait: number }> = [
+    { name: '1-kickoff.jpg',  url: base + '?shot=kickoff',  wait: 1200 },
+    { name: '2-play.jpg',     url: base + '?shot=play',     wait: 1400 },
+    { name: '3-goal.jpg',     url: base + '?shot=goal',     wait: 1400 },
+    { name: '4-fulltime.jpg', url: base + '?shot=fulltime', wait: 1200 },
+  ];
+
+  for (const shot of shots) {
+    const outPath = join(shotsDir, shot.name);
+    const tmpPng = join(shotsDir, `_tmp_${shot.name}.png`);
+    try {
+      capturePng(chrome, shot.url, tmpPng, shot.wait);
+      pngToJpeg(tmpPng, outPath, 256 * 1024);
+      console.log(`screenshot: ${shot.name} (${statSync(outPath).size} bytes)`);
+    } catch (e) {
+      console.error(`screenshot failed for ${shot.name}:`, (e as Error).message);
+    } finally {
+      try { unlinkSync(tmpPng); } catch {}
+    }
+  }
+
+  await server.close();
+}
+
+function findChrome(): string | null {
+  const candidates = [
+    '/root/.cache/ms-playwright/chromium-1208/chrome-linux64/chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  // Try globbing playwright cache
+  try {
+    const base = '/root/.cache/ms-playwright';
+    for (const entry of readdirSync(base)) {
+      const p = join(base, entry, 'chrome-linux64', 'chrome');
+      if (existsSync(p)) return p;
+    }
+  } catch {}
+  return null;
+}
+
+function capturePng(chrome: string, url: string, outPath: string, waitMs: number): void {
+  // Use --virtual-time-budget to let animations settle; also give real time for load.
+  // virtual-time-budget makes timers/rafs run fast; add real budget for rendering.
+  const args = [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-gpu',
+    '--disable-dev-shm-usage',
+    '--hide-scrollbars',
+    '--run-all-compositor-stages-before-draw',
+    `--screenshot=${outPath}`,
+    '--window-size=1280,720',
+    `--virtual-time-budget=${Math.max(2000, waitMs + 1500)}`,
+    url,
+  ];
+  const res = spawnSync(chrome, args, {
+    timeout: 30000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, HOME: process.env.HOME || '/root' },
+  });
+  if (res.error) throw res.error;
+  if (!existsSync(outPath)) {
+    const stderr = (res.stderr || Buffer.alloc(0)).toString('utf8').slice(0, 500);
+    throw new Error(`chrome did not produce screenshot. exit=${res.status} stderr=${stderr}`);
+  }
+}
+
+function pngToJpeg(pngPath: string, jpgPath: string, maxBytes: number): void {
+  // Use python3 + PIL to convert PNG to JPEG under size cap.
+  const script = `
+import sys
+from PIL import Image
+png, jpg, max_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3])
+img = Image.open(png).convert('RGB')
+# Ensure 1280x720
+if img.size != (1280, 720):
+    img = img.resize((1280, 720), Image.LANCZOS)
+quality = 88
+while quality >= 40:
+    img.save(jpg, 'JPEG', quality=quality, optimize=True, progressive=True)
+    import os
+    if os.path.getsize(jpg) <= max_bytes:
+        break
+    quality -= 6
+# If still too big, scale down slightly
+import os
+if os.path.getsize(jpg) > max_bytes:
+    for scale in [0.9, 0.8, 0.7]:
+        w, h = int(1280*scale), int(720*scale)
+        im2 = img.resize((w, h), Image.LANCZOS)
+        im2.save(jpg, 'JPEG', quality=72, optimize=True, progressive=True)
+        if os.path.getsize(jpg) <= max_bytes:
+            break
+`;
+  const res = spawnSync('python3', ['-c', script, pngPath, jpgPath, String(maxBytes)], {
+    timeout: 30000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    const err = (res.stderr || Buffer.alloc(0)).toString('utf8').slice(0, 800);
+    throw new Error(`pngToJpeg failed: ${err}`);
+  }
+  if (!existsSync(jpgPath)) throw new Error('pngToJpeg did not create output');
+  const size = statSync(jpgPath).size;
+  if (size > maxBytes) {
+    throw new Error(`jpeg too large: ${size} bytes`);
+  }
+}
+
+function serveGame(root: string): Promise<{ port: number; close: () => Promise<void> }> {
+  const MIME: Record<string, string> = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.mjs': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.svg': 'image/svg+xml',
+    '.wav': 'audio/wav',
+    '.mp3': 'audio/mpeg',
+  };
+
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? '/', 'http://localhost');
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      response.writeHead(400).end('bad request');
+      return;
+    }
+    if (pathname.endsWith('/')) pathname += 'index.html';
+    const file = resolve(join(root, normalize(pathname)));
+    if (file !== root && !file.startsWith(root + sep)) {
+      response.writeHead(403).end('forbidden');
+      return;
+    }
+    let size: number;
+    try {
+      const st = statSync(file);
+      if (!st.isFile()) throw new Error('not a file');
+      size = st.size;
+    } catch {
+      response.writeHead(404).end('not found');
+      return;
+    }
+    response.writeHead(200, {
+      'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
+      'content-length': size,
+      'cache-control': 'no-store',
+    });
+    createReadStream(file).pipe(response);
+  });
+
+  return new Promise((resolvePromise, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      resolvePromise({
+        port,
+        close: () => new Promise<void>((resClose) => server.close(() => resClose())),
+      });
+    });
+  });
+}
+
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
 
-/**
- * Every refusal buildDossier would make of `dir` under `caps`, one line each, where buildDossier itself stops at the
- * first: a cap (`dossier cap:`) with the path over it and what was measured, a count or bytes, or another rule a file
- * breaks (`dossier:`). `root` is the directory the kit hands in, game or app. It reads only directory listings and
- * each screenshot's first 8 bytes.
- */
 function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): string[] {
   const found: string[] = [];
   const n = (v: number): string => v.toLocaleString('en-US');
@@ -76,7 +265,6 @@ function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): 
     }
   };
 
-  // The tree, walked as buildDossier walks it: every file, directory and link is an entry, and the files' sizes are summed.
   const treeDir = join(dir, root);
   const maxEntries = cap('max_files') ?? Infinity;
   const maxTreeBytes = cap('max_bytes') ?? Infinity;
@@ -86,7 +274,6 @@ function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): 
     const files: { path: string; bytes: number }[] = [];
     const directories: string[] = [];
     const longPaths: string[] = [];
-    // The entries in each directory at the tree's root, at any depth: where a count over the cap comes from.
     const under = new Map<string, number>();
     let entries = 0;
     const stack = [''];
@@ -124,7 +311,6 @@ function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): 
     else if (index.bytes > INDEX_HTML_MAX_BYTES) found.push(`dossier cap: ${root}/index.html is ${n(index.bytes)} bytes (max ${n(INDEX_HTML_MAX_BYTES)})`);
   }
 
-  // screenshots/: its plain files whose names do not start with '.', in name order, as buildDossier reads them.
   const shotsDir = join(dir, 'screenshots');
   const maxShots = Math.min(caps.screenshots?.max ?? DOSSIER_MAX_IMAGES, DOSSIER_MAX_IMAGES);
   const maxShotBytes = Math.min(caps.screenshots?.max_bytes ?? DOSSIER_MAX_BYTES, DOSSIER_MAX_BYTES);
@@ -157,13 +343,11 @@ function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): 
   return found;
 }
 
-/** What main.ts prints on stderr when buildDossier refuses: every refusal dossierRefusals finds, then buildDossier's own words. */
 function refusalReport(dir: string, root: 'game' | 'app', caps: DossierCaps, err: Error): string {
   let found: string[] = [];
   try {
     found = dossierRefusals(dir, root, caps);
   } catch {
-    // A file that went away mid-walk: buildDossier's own words below still name what it refused.
   }
   if (found.length === 0) return `main.ts: no dossier.json written: ${err.message}`;
   return [

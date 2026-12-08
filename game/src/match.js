@@ -1,299 +1,360 @@
-// Match state machine: kickoff, play, goal celebration, halftime, full-time, and stats.
-// Owns the clock, score, possession/shots/passes tracking, and commentary ticker.
+// Match state machine for Sepak Tangkis League.
+// Handles kickoff/playing/goal/halftime/fulltime flow, clock, and match stats.
 
-import { MATCH, PITCH, TEAM_HOME, TEAM_AWAY } from './config.js';
-import { resetPositions, playersOf, getPlayerById } from './entities.js';
+import { MATCH, PITCH } from './config.js';
+import { resetPositions, playersOf } from './entities.js';
+import { setSides } from './sides.js';
 import { attachBallToPlayer } from './ball.js';
 import { triggerGoalFx } from './particles.js';
-import { createRandom, pick } from './random.js';
-import { attacksRight, attackGoalX, setSides, flipSides } from './sides.js';
 
-const COMMENTARY = {
-  kickoff: [
-    'Wasit meniup peluit! Pertandingan dimulai!',
-    'Sepak mula! RW 04 vs RT 07, liga kampung paling panas!',
-    'Kickoff! Siapa yang akan jadi pahlawan hari ini?',
-  ],
-  pass: [
-    'Umpan rapi mengalir!',
-    'Sentuhan satu-dua yang manis!',
-    'Bola diputar, cari celah!',
-    'Operan terukur, ruang terbuka!',
-  ],
-  shot: [
-    'Tendangan keras ke gawang!',
-    'Dilepas! Penonton menahan napas!',
-    'Shooting! Kiper siap-siap!',
-    'Percobaan berani ke arah gawang!',
-  ],
-  goalHome: [
-    'GOOOL! RW 04 Merah merobek jala!',
-    'GOL! Kampung merah bergemuruh!',
-    'RW 04 cetak gol! Warung Sari Rasa traktir sorakan!',
-  ],
-  goalAway: [
-    'GOOOL! RT 07 Biru membalas!',
-    'GOL! Biru bikin stadion mini meledak!',
-    'RT 07 mencetak gol! Kopi Kampung tumpah saking heboh!',
-  ],
-  save: [
-    'Kiper sigap! Diselamatkan!',
-    'Refleks bagus! Bola masih aman.',
-  ],
-  halftime: [
-    'Babak pertama usai. Saatnya minum es teh!',
-    'Turun minum! Pelatih kampung kasih instruksi.',
-  ],
-  secondHalf: [
-    'Babak kedua dimulai! Semangat baru!',
-    'Kickoff babak kedua! Masih terbuka lebar!',
-  ],
-  fulltime: [
-    'Peluit panjang! Pertandingan selesai!',
-    'Laga sengit berakhir! Terima kasih sudah main!',
-  ],
-  tackle: [
-    'Sapuan bersih! Bola direbut.',
-    'Duel keras, bola pindah kaki!',
-    'Tekel tepat waktu, serangan diputus!',
-  ],
-};
+const KICKOFF_LINES = [
+  'Sepak mula! RW 04 Merah vs RT 07 Biru, liga kampung paling panas!',
+  'Wasit meniup peluit, bola menggelinding di lapangan tanah legenda!',
+  'Sorak penonton kampung membara! Siapa yang akan jadi pahlawan hari ini?',
+];
+
+const GOAL_LINES_HOME = [
+  'GOOOL! RW 04 Merah membobol gawang! Kampung bergemuruh!',
+  'Gila! Tendangan RW 04 masuk! Penonton melompat dari bangku kayu!',
+  'RW 04 Merah mencetak gol! Aduh, kiper RT 07 hanya bisa melongo!',
+];
+
+const GOAL_LINES_AWAY = [
+  'GOOOL! RT 07 Biru membalas! Suara sorak mengguncang pinggir lapangan!',
+  'RT 07 Biru mencetak gol! Tembakan jitu, kiper tak berkutik!',
+  'Gol untuk RT 07! Kampung sebelah langsung pesta di tepi sawah!',
+];
+
+const HALFTIME_LINES = [
+  'Babak pertama usai! Pemain istirahat, penonton cari es teh.',
+  'Turun minum! Pelatih kampung sibuk memberi arahan sambil kipas-kipas.',
+];
+
+const FULLTIME_LINES = [
+  'Peluit panjang! Pertandingan selesai, cerita baru lahir di lapangan kampung.',
+  'Laga usai! Pemenang dielu-elukan, yang kalah minta revanche minggu depan.',
+];
+
+function pickLine(lines, n) {
+  return lines[Math.abs(n) % lines.length];
+}
 
 export function createMatchState() {
   return {
     phase: 'title', // title | kickoff | playing | goal | halftime | fulltime | paused
-    prevPhase: 'playing',
+    prevPhase: 'title',
     half: 1,
-    clock: 0,            // seconds elapsed in current half
-    timeScale: 1,
+    clock: 0, // seconds elapsed in current half (0..halfSeconds)
     message: 'SEPAK TANGKIS LEAGUE',
-    messageTimer: 0,
+    messageTimer: 999,
+    subMessage: '',
+    kickoffTeam: 'home',
+    lastScorer: null,
     ticker: [],
-    tickerTimer: 0,
-    tickerCurrent: 'Selamat datang di Sepak Tangkis League! RW 04 Merah vs RT 07 Biru.',
-    goalScorer: null,
-    goalTeam: null,
-    pauseReason: null,
+    tickerCurrent: 'Selamat datang di Sepiak Tangkis! RW 04 Merah vs RT 07 Biru.',
+    tickerTimer: 3.5,
     stats: {
       scoreHome: 0,
       scoreAway: 0,
       shots: { home: 0, away: 0 },
       passes: { home: 0, away: 0 },
-      possession: { home: 0, away: 0 }, // seconds of credited possession
-      goals: [], // {half, minute, team}
+      possession: { home: 0, away: 0 }, // accumulated seconds (approx)
+      goals: [], // { half, minute, team }
     },
-    rng: createRandom(20261207),
   };
 }
 
-export function matchMinute(state) {
-  const m = state.half !== undefined ? state : state.match;
-  const base = m.half === 1 ? 0 : 45;
-  const mins = (m.clock / MATCH.halfSeconds) * MATCH.minutesPerHalf;
-  return Math.min(base + Math.floor(mins), m.half === 1 ? 45 : 90);
-}
-
-export function matchClockLabel(state) {
-  const mins = matchMinute(state);
-  return `${String(mins).padStart(2, '0')}:00`;
-}
-
-/** Reset everyone to formation and put the kicking team's CM on the centre spot. */
-export function placeKickoff(state, kickTeam) {
-  resetPositions(state);
-  const cm = playersOf(state, kickTeam).find(p => p.role === 'CM');
-  if (!cm) return;
-  const dir = attacksRight(state, kickTeam) ? 1 : -1;
-  cm.x = PITCH.midX - dir * 26;
-  cm.y = PITCH.midY;
-  cm.vx = 0;
-  cm.vy = 0;
-  cm.facing = attacksRight(state, kickTeam) ? 0 : Math.PI;
-  cm.kickCooldown = 0;
-  state.ball.lastTouchTeam = kickTeam;
-  state.ball.lastTouchPlayer = cm.id;
-  state.ball.owner = cm.id;
-  state.ball.vx = 0;
-  state.ball.vy = 0;
-  state.ball.loft = 0;
-  state.ball.loftV = 0;
-  state.ball.curve = 0;
-  attachBallToPlayer(state.ball, cm);
-}
-
 export function resetMatch(state) {
-  const m = state.match;
+  const m = state.match || createMatchState();
   m.phase = 'kickoff';
   m.prevPhase = 'kickoff';
   m.half = 1;
   m.clock = 0;
-  m.stats.scoreHome = 0;
-  m.stats.scoreAway = 0;
-  m.stats.shots.home = 0;
-  m.stats.shots.away = 0;
-  m.stats.passes.home = 0;
-  m.stats.passes.away = 0;
-  m.stats.possession.home = 0;
-  m.stats.possession.away = 0;
-  m.stats.goals = [];
-  m.ticker.length = 0;
-  m.tickerTimer = 2.2;
-  m.tickerCurrent = pick(m.rng, COMMENTARY.kickoff);
   m.message = 'KICKOFF!';
-  m.messageTimer = 1.5;
-  m.goalScorer = null;
-  m.goalTeam = null;
+  m.messageTimer = MATCH.kickoffDelay;
+  m.subMessage = 'Babak 1 dimulai';
+  m.kickoffTeam = 'home';
+  m.lastScorer = null;
+  m.ticker = [];
+  m.tickerCurrent = pickLine(KICKOFF_LINES, Math.floor(Math.random() * KICKOFF_LINES.length));
+  m.tickerTimer = 3.0;
+  m.stats = {
+    scoreHome: 0,
+    scoreAway: 0,
+    shots: { home: 0, away: 0 },
+    passes: { home: 0, away: 0 },
+    possession: { home: 0, away: 0 },
+    goals: [],
+  };
+
+  state.match = m;
+  state.stats = m.stats;
+  state.homeAttacksRight = true;
   setSides(state, false);
-  placeKickoff(state, 'home');
-  const cm = playersOf(state, 'home').find(p => p.role === 'CM');
-  if (cm) state.controlledId = cm.id;
+  resetPositions(state);
+
+  // Give kickoff ball to center mid of kickoff team.
+  const kicker = playersOf(state, m.kickoffTeam).find(p => p.role === 'CM') || playersOf(state, m.kickoffTeam)[1];
+  if (kicker) {
+    kicker.x = PITCH.midX - (m.kickoffTeam === 'home' ? 24 : -24);
+    kicker.y = PITCH.midY;
+    kicker.facing = m.kickoffTeam === 'home' ? 0 : Math.PI;
+    state.ball.owner = kicker.id;
+    state.ball.lastTouchTeam = kicker.team;
+    state.ball.lastTouchPlayer = kicker.id;
+    attachBallToPlayer(state.ball, kicker);
+  }
+  return m;
 }
 
-export function startSecondHalf(state) {
-  const m = state.match;
-  m.half = 2;
-  m.clock = 0;
-  m.phase = 'kickoff';
-  m.message = 'BABAK KEDUA!';
-  m.messageTimer = 1.5;
-  m.tickerCurrent = pick(m.rng, COMMENTARY.secondHalf);
-  m.tickerTimer = 2.5;
-  flipSides(state);
-  placeKickoff(state, 'away');
-  // Keep human in control of the central midfielder after the side switch.
-  const homeCm = playersOf(state, 'home').find(p => p.role === 'CM') || playersOf(state, 'home')[3];
-  if (homeCm) state.controlledId = homeCm.id;
+export function matchMinute(match) {
+  // Map elapsed half seconds to 0..45 (or 45..90) match minutes.
+  const base = match.half === 1 ? 0 : MATCH.minutesPerHalf;
+  const frac = MATCH.halfSeconds > 0 ? (match.clock / MATCH.halfSeconds) : 0;
+  const min = base + Math.floor(frac * MATCH.minutesPerHalf);
+  return Math.max(0, Math.min(90, min));
 }
 
-export function scoreGoal(state, scoringTeam, fx, audio) {
+export function matchClockLabel(match) {
+  const min = matchMinute(match);
+  const sec = Math.floor((match.clock % (MATCH.halfSeconds / MATCH.minutesPerHalf)) * 60 / (MATCH.halfSeconds / MATCH.minutesPerHalf));
+  // Show match minutes as MM:SS style within the compressed half for clarity.
+  const totalSec = Math.max(0, Math.floor(match.clock));
+  const s = totalSec % 60;
+  const m = Math.floor(totalSec / 60);
+  // Prefer the "match minute" display prominently; keep it simple.
+  return `${String(min).padStart(2, '0')}'`;
+}
+
+export function matchClockDetail(match) {
+  const totalSec = Math.max(0, Math.floor(match.clock));
+  const s = totalSec % 60;
+  const m = Math.floor(totalSec / 60);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function pushTicker(state, kind) {
   const m = state.match;
-  if (m.phase !== 'playing' && m.phase !== 'kickoff') return;
+  if (!m) return;
+  const lines = {
+    pass: [
+      'Umpan rapi mengalir! Permainan cantik dari kampung.',
+      'Sentuhan satu-dua, bola bergerak cepat!',
+      'Umpan terukur, rekan setim siap menerima.',
+    ],
+    shot: [
+      'Tendangan dilepas! Penonton menahan napas!',
+      'Peluang! Bola meluncur ke arah gawang!',
+      'Ditembak! Kiper harus sigap sekarang!',
+    ],
+    save: [
+      'Kiper sigap! Tembakan diselamatkan!',
+      'Penjaga gawang membaca arah bola dengan baik!',
+    ],
+    tackle: [
+      'Sapu bersih! Bola direbut dengan tegas.',
+      'Tekelan tepat waktu, serangan diputus!',
+    ],
+    roam: [
+      'Perebutan bola di tengah lapangan makin panas.',
+      'Kedua tim saling tekan, tak ada ruang lega.',
+    ],
+  };
+  const pool = lines[kind] || lines.roam;
+  const line = pickLine(pool, (m.stats.scoreHome + m.stats.scoreAway + m.stats.shots.home + m.stats.shots.away + Math.floor(state.time || 0)));
+  // Avoid spamming same line too quickly.
+  if (m.tickerCurrent === line && m.tickerTimer > 1.0) return;
+  m.tickerCurrent = line;
+  m.tickerTimer = 2.2;
+}
+
+export function scoreGoal(state, team, fx, audio) {
+  const m = state.match;
+  if (!m || m.phase === 'goal' || m.phase === 'halftime' || m.phase === 'fulltime') return;
+  if (team === 'home') m.stats.scoreHome += 1;
+  else m.stats.scoreAway += 1;
+  m.lastScorer = team;
   m.phase = 'goal';
-  m.goalTeam = scoringTeam;
-  m.goalScorer = state.ball.lastTouchPlayer || null;
   m.message = 'GOOOL!';
   m.messageTimer = MATCH.goalPause;
-  if (scoringTeam === 'home') {
-    m.stats.scoreHome += 1;
-    m.tickerCurrent = pick(m.rng, COMMENTARY.goalHome);
-  } else {
-    m.stats.scoreAway += 1;
-    m.tickerCurrent = pick(m.rng, COMMENTARY.goalAway);
+  m.subMessage = team === 'home' ? 'RW 04 Merah mencetak gol!' : 'RT 07 Biru mencetak gol!';
+  m.kickoffTeam = team === 'home' ? 'away' : 'home'; // conceding team kicks off
+  m.stats.goals.push({ half: m.half, minute: matchMinute(m), team });
+
+  const pool = team === 'home' ? GOAL_LINES_HOME : GOAL_LINES_AWAY;
+  m.tickerCurrent = pickLine(pool, m.stats.scoreHome + m.stats.scoreAway);
+  m.tickerTimer = 3.2;
+
+  // FX at the goal that was scored into.
+  const goalX = team === 'home' ? PITCH.right : PITCH.left;
+  if (fx) triggerGoalFx(fx, goalX, PITCH.midY);
+  if (audio) {
+    try { audio.goal(); } catch (e) { /* ignore */ }
   }
+}
+
+function beginKickoff(state, team, msg) {
+  const m = state.match;
+  resetPositions(state);
+  m.phase = 'kickoff';
+  m.kickoffTeam = team;
+  m.message = 'KICKOFF!';
+  m.messageTimer = MATCH.kickoffDelay;
+  m.subMessage = msg || (m.half === 1 ? 'Babak 1' : 'Babak 2');
+  const kicker = playersOf(state, team).find(p => p.role === 'CM') || playersOf(state, team)[1];
+  if (kicker) {
+    kicker.x = PITCH.midX - (team === 'home' ? 24 : -24);
+    kicker.y = PITCH.midY;
+    kicker.facing = team === 'home' ? 0 : Math.PI;
+    state.ball.owner = kicker.id;
+    state.ball.lastTouchTeam = kicker.team;
+    state.ball.lastTouchPlayer = kicker.id;
+    attachBallToPlayer(state.ball, kicker);
+  }
+  // keep controlled player sensible
+  const humanCM = playersOf(state, state.humanTeam || 'home').find(p => p.role === 'CM');
+  if (humanCM) state.controlledId = humanCM.id;
+}
+
+function endToHalftime(state, audio) {
+  const m = state.match;
+  m.phase = 'halftime';
+  m.message = 'HALFTIME';
+  m.messageTimer = MATCH.halftimePause;
+  m.subMessage = 'Ganti sisi! Istirahat sebentar.';
+  m.tickerCurrent = pickLine(HALFTIME_LINES, m.stats.scoreHome + m.stats.scoreAway);
   m.tickerTimer = 3.0;
-  m.stats.goals.push({ half: m.half, minute: matchMinute(m), team: scoringTeam });
-  // Goal fx at the goal that was scored INTO.
-  const gx = attackGoalX(state, scoringTeam);
-  triggerGoalFx(fx, gx, PITCH.midY);
-  if (audio) audio.goal();
+  if (audio) {
+    try { audio.whistle(2); audio.setCrowd(0.12); } catch (e) {}
+  }
+}
+
+function endToFulltime(state, audio) {
+  const m = state.match;
+  m.phase = 'fulltime';
+  m.message = 'FULL TIME!';
+  m.messageTimer = 999;
+  const h = m.stats.scoreHome;
+  const a = m.stats.scoreAway;
+  if (h > a) m.subMessage = 'RW 04 Merah menang!';
+  else if (a > h) m.subMessage = 'RT 07 Biru menang!';
+  else m.subMessage = 'Seri! Pertandingan sengit.';
+  m.tickerCurrent = pickLine(FULLTIME_LINES, h + a);
+  m.tickerTimer = 4.0;
+  if (audio) {
+    try { audio.whistle(3); audio.setCrowd(0.1); } catch (e) {}
+  }
 }
 
 export function updateMatch(state, dt, fx, audio) {
   const m = state.match;
+  if (!m) return 'none';
 
-  // Advance commentary ticker.
-  m.tickerTimer -= dt;
-  if (m.tickerTimer <= 0 && m.ticker.length > 0) {
-    m.tickerCurrent = m.ticker.shift();
+  // Ticker timer always ticks down (except maybe title pause)
+  if (m.tickerTimer > 0) {
+    m.tickerTimer -= dt;
+    if (m.tickerTimer <= 0) {
+      m.tickerTimer = 0;
+      // Keep current line as ambient; do not blank.
+    }
+  }
+
+  // Ambient ticker refresh occasionally during play
+  if (m.phase === 'playing' && m.tickerTimer <= 0) {
+    const ambient = [
+      'Penonton kampung bertepuk sambil menikmati es teh.',
+      'Bola berpindah kaki, mencari celah di pertahanan.',
+      'Pemain sayap mencoba lari ke ruang kosong!',
+      'Lini tengah saling sikut berebut kendali bola.',
+      'Supporter RW 04 dan RT 07 saling sahut menyemangati.',
+    ];
+    m.tickerCurrent = pickLine(ambient, Math.floor((state.time || 0) * 0.7) + m.stats.shots.home + m.stats.shots.away);
     m.tickerTimer = 3.2;
   }
 
-  if (m.messageTimer > 0) m.messageTimer -= dt;
+  if (m.phase === 'title' || m.phase === 'paused' || m.phase === 'fulltime') {
+    return m.phase;
+  }
 
-  switch (m.phase) {
-    case 'title':
-      return 'title';
-
-    case 'kickoff':
-      // Short delay then release the ball into play.
-      if (m.messageTimer <= 0) {
-        m.phase = 'playing';
-        m.message = '';
-        if (audio) audio.whistle(1);
+  if (m.phase === 'kickoff') {
+    m.messageTimer -= dt;
+    if (m.messageTimer <= 0) {
+      m.phase = 'playing';
+      m.message = '';
+      m.subMessage = '';
+      m.messageTimer = 0;
+      if (audio) {
+        try { audio.whistle(1); audio.setCrowd(0.18); } catch (e) {}
       }
-      return 'kickoff';
-
-    case 'playing': {
-      m.clock += dt;
-      creditPossession(state, dt);
-
-      // End of half / full time.
-      if (m.clock >= MATCH.halfSeconds) {
-        m.clock = MATCH.halfSeconds;
-        if (m.half === 1) {
-          m.phase = 'halftime';
-          m.message = 'TURUN MINUM!';
-          m.messageTimer = MATCH.halftimePause;
-          m.tickerCurrent = pick(m.rng, COMMENTARY.halftime);
-          m.tickerTimer = 3.5;
-          if (audio) audio.whistle(2);
-        } else {
-          m.phase = 'fulltime';
-          m.message = 'FULL TIME!';
-          m.messageTimer = 999;
-          m.tickerCurrent = pick(m.rng, COMMENTARY.fulltime);
-          m.tickerTimer = 99;
-          if (audio) audio.whistle(3);
-        }
-      }
-      return 'playing';
     }
-
-    case 'goal':
-      // After celebration, concede team restarts from center.
-      if (m.messageTimer <= 0) {
-        const conceding = m.goalTeam === 'home' ? 'away' : 'home';
-        placeKickoff(state, conceding);
-        const homeCm = playersOf(state, 'home').find(p => p.role === 'CM') || playersOf(state, 'home')[3];
-        if (homeCm) state.controlledId = homeCm.id;
-        m.phase = 'kickoff';
-        m.message = 'KICKOFF!';
-        m.messageTimer = 0.9;
-      }
-      return 'goal';
-
-    case 'halftime':
-      if (m.messageTimer <= 0) {
-        startSecondHalf(state);
-      }
-      return 'halftime';
-
-    case 'fulltime':
-      return 'fulltime';
-
-    case 'paused':
-      return 'paused';
-
-    default:
-      return m.phase;
+    return m.phase;
   }
-}
 
-function creditPossession(state, dt) {
-  const m = state.match;
-  const owner = state.ball.owner ? getPlayerById(state, state.ball.owner) : null;
-  if (owner) {
-    m.stats.possession[owner.team] += dt;
-    return;
+  if (m.phase === 'goal') {
+    m.messageTimer -= dt;
+    // keep ball mostly settled (game.js already dampens)
+    if (m.messageTimer <= 0) {
+      // After goal: if we were in last moments of 2nd half and time is up, end.
+      if (m.half === 2 && m.clock >= MATCH.halfSeconds) {
+        endToFulltime(state, audio);
+      } else if (m.half === 1 && m.clock >= MATCH.halfSeconds) {
+        endToHalftime(state, audio);
+      } else {
+        beginKickoff(state, m.kickoffTeam, m.half === 1 ? 'Lanjut babak 1' : 'Lanjut babak 2');
+        if (audio) { try { audio.setCrowd(0.16); } catch (e) {} }
+      }
+    }
+    return m.phase;
   }
-  // Loose ball: give a small credit to the side currently in the attacking half.
-  const homeRight = attacksRight(state, 'home');
-  const homeSide = homeRight ? state.ball.x > PITCH.midX : state.ball.x < PITCH.midX;
-  if (homeSide) m.stats.possession.home += dt * 0.25;
-  else m.stats.possession.away += dt * 0.25;
-}
 
-export function pushTicker(state, kind) {
-  const m = state.match ? state.match : state;
-  const lines = COMMENTARY[kind];
-  if (!lines) return;
-  m.ticker.push(pick(m.rng, lines));
-  // Keep the queue short so commentary stays fresh.
-  if (m.ticker.length > 4) m.ticker.shift();
-}
+  if (m.phase === 'halftime') {
+    m.messageTimer -= dt;
+    if (m.messageTimer <= 0) {
+      // Switch sides and start second half.
+      m.half = 2;
+      m.clock = 0;
+      setSides(state, true);
+      beginKickoff(state, 'away', 'Babak 2 dimulai');
+      m.tickerCurrent = 'Babak kedua! RW 04 dan RT 07 bertukar sisi.';
+      m.tickerTimer = 3.0;
+      if (audio) { try { audio.whistle(1); } catch (e) {} }
+    }
+    return m.phase;
+  }
 
-export function getCommentary(kind) {
-  const lines = COMMENTARY[kind];
-  if (!lines) return '';
-  return lines[Math.floor(Math.random() * lines.length)];
+  if (m.phase === 'playing') {
+    m.clock += dt;
+
+    // Possession tracking (rough): credit team owning ball, else nearest team.
+    let ownerTeam = null;
+    if (state.ball && state.ball.owner) {
+      const owner = playersOf(state, 'home').concat(playersOf(state, 'away')).find(p => p.id === state.ball.owner);
+      if (owner) ownerTeam = owner.team;
+    } else if (state.ball) {
+      // nearest player
+      let best = null;
+      let bestD = Infinity;
+      for (const p of playersOf(state, 'home').concat(playersOf(state, 'away'))) {
+        const dx = p.x - state.ball.x;
+        const dy = p.y - state.ball.y;
+        const d = dx * dx + dy * dy;
+        if (d < bestD) { bestD = d; best = p; }
+      }
+      if (best) ownerTeam = best.team;
+    }
+    if (ownerTeam === 'home') m.stats.possession.home += dt;
+    else if (ownerTeam === 'away') m.stats.possession.away += dt;
+
+    if (m.clock >= MATCH.halfSeconds) {
+      m.clock = MATCH.halfSeconds;
+      if (m.half === 1) {
+        endToHalftime(state, audio);
+      } else {
+        endToFulltime(state, audio);
+      }
+    }
+    return m.phase;
+  }
+
+  return m.phase;
 }
