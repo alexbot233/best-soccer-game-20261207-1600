@@ -1,0 +1,22 @@
+[
+  {
+    "name": "1-kickoff.jpg",
+    "url": "/?shot=kickoff",
+    "desc": "Kickoff scene with pitch, teams, scoreboard"
+  },
+  {
+    "name": "2-play.jpg",
+    "url": "/?shot=play",
+    "desc": "Gameplay with pass/shot HUD and stamina"
+  },
+  {
+    "name": "3-goal.jpg",
+    "url": "/?shot=goal",
+    "desc": "Goal celebration with confetti and crowd reaction"
+  },
+  {
+    "name": "4-fulltime.jpg",
+    "url": "/?shot=fulltime",
+    "desc": "Full-time result screen with stats"
+  }
+]
