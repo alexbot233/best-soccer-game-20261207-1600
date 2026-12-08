@@ -119,6 +119,7 @@ export function resetPositions(state) {
   ball.vy = 0;
   ball.loft = 0;
   ball.loftV = 0;
+  ball.curve = 0;
   ball.owner = null;
   ball.trail.length = 0;
 }

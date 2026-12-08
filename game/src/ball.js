@@ -20,7 +20,8 @@ export function kickBall(ball, angle, speed, loft = 0, curve = 0) {
   ball.vy = Math.sin(angle) * speed;
   ball.owner = null;
   ball.loft = loft;
-  ball.loftV = loft > 0 ? loft * 3.2 : 0;
+  // Lift scales with loft so a driven shot skims and a charged strike rises.
+  ball.loftV = loft > 0 ? 5.5 + loft * 3.6 : 0;
   ball.curve = curve;
 }
 
@@ -59,29 +60,33 @@ export function updateBall(ball, dt, audio) {
   // Loft (visual arc) - doesn't affect goal collision except the ball must be below the bar
   if (ball.loft > 0 || ball.loftV !== 0) {
     ball.loft += ball.loftV * dt;
-    ball.loftV -= 18 * dt;
+    ball.loftV -= 34 * dt; // gravity pulls a rising shot back down
     if (ball.loft <= 0) {
+      // Landing: a dipping ball keeps more pace than a skied one.
+      const impact = clamp(-ball.loftV, 0, 40);
+      const damp = 0.9 - Math.min(0.22, impact * 0.004);
       ball.loft = 0;
       ball.loftV = 0;
-      ball.curve = 0;
-      // landing dampens speed a bit
-      ball.vx *= 0.88;
-      ball.vy *= 0.88;
+      ball.curve *= 0.35;
+      ball.vx *= damp;
+      ball.vy *= damp;
+      if (Math.abs(ball.vx) + Math.abs(ball.vy) > 40 && audio) audio.bounce();
     }
   }
 
   // Swerve: spin bends an airborne ball sideways while it travels.
-  if (ball.curve && ball.loft > 0.4) {
+  if (ball.curve && ball.loft > 0.6) {
     const sp = len(ball.vx, ball.vy);
     if (sp > 10) {
       const nx = -ball.vy / sp;
       const ny = ball.vx / sp;
-      ball.vx += nx * ball.curve * dt;
-      ball.vy += ny * ball.curve * dt;
+      const turn = 1 + clamp(ball.loft / 18, 0, 0.8); // more bend when it's up
+      ball.vx += nx * ball.curve * turn * dt;
+      ball.vy += ny * ball.curve * turn * dt;
     }
-    ball.curve *= Math.pow(0.985, dt * 60);
+    ball.curve *= Math.pow(0.982, dt * 60);
   } else {
-    ball.curve = 0;
+    ball.curve *= Math.pow(0.9, dt * 60);
   }
 
   // Friction
@@ -112,24 +117,31 @@ export function updateBall(ball, dt, audio) {
       // The net catches the ball a little behind the line.
       if (ball.x - ball.r < PITCH.left - PITCH.goalDepth + 4) {
         ball.x = PITCH.left - PITCH.goalDepth + ball.r + 4;
-        ball.vx = Math.abs(ball.vx) * 0.2;
+        ball.vx = Math.abs(ball.vx) * 0.18;
+        ball.vy *= 0.55;
+        ball.curve *= 0.2;
         bounced = true;
       }
     } else if (ball.y <= PITCH.goalTop + ball.r && ball.y >= PITCH.goalTop - 14 && Math.abs(ball.x - PITCH.left) < 14) {
       post = true;
       ball.y = PITCH.goalTop - ball.r;
-      ball.vy = -Math.abs(ball.vy) * BALL.bounce;
-      ball.vx = Math.abs(ball.vx) * BALL.bounce;
+      ball.vy = -Math.abs(ball.vy) * 0.62 - 35;
+      ball.vx = Math.abs(ball.vx) * 0.55 + 55;
+      ball.loftV = Math.max(ball.loftV, 6);
+      ball.curve *= 0.3;
       bounced = true;
     } else if (ball.y >= PITCH.goalBottom - ball.r && ball.y <= PITCH.goalBottom + 14 && Math.abs(ball.x - PITCH.left) < 14) {
       post = true;
       ball.y = PITCH.goalBottom + ball.r;
-      ball.vy = Math.abs(ball.vy) * BALL.bounce;
-      ball.vx = Math.abs(ball.vx) * BALL.bounce;
+      ball.vy = Math.abs(ball.vy) * 0.62 + 35;
+      ball.vx = Math.abs(ball.vx) * 0.55 + 55;
+      ball.loftV = Math.max(ball.loftV, 6);
+      ball.curve *= 0.3;
       bounced = true;
     } else {
       ball.x = PITCH.left + ball.r;
       ball.vx = Math.abs(ball.vx) * BALL.bounce;
+      ball.vy *= 0.92;
       bounced = true;
     }
   }
@@ -140,24 +152,31 @@ export function updateBall(ball, dt, audio) {
       if (ball.x - ball.r >= PITCH.right) goal = 'home';
       if (ball.x + ball.r > PITCH.right + PITCH.goalDepth - 4) {
         ball.x = PITCH.right + PITCH.goalDepth - ball.r - 4;
-        ball.vx = -Math.abs(ball.vx) * 0.2;
+        ball.vx = -Math.abs(ball.vx) * 0.18;
+        ball.vy *= 0.55;
+        ball.curve *= 0.2;
         bounced = true;
       }
     } else if (ball.y <= PITCH.goalTop + ball.r && ball.y >= PITCH.goalTop - 14 && Math.abs(ball.x - PITCH.right) < 14) {
       post = true;
       ball.y = PITCH.goalTop - ball.r;
-      ball.vy = -Math.abs(ball.vy) * BALL.bounce;
-      ball.vx = -Math.abs(ball.vx) * BALL.bounce;
+      ball.vy = -Math.abs(ball.vy) * 0.62 - 35;
+      ball.vx = -Math.abs(ball.vx) * 0.55 - 55;
+      ball.loftV = Math.max(ball.loftV, 6);
+      ball.curve *= 0.3;
       bounced = true;
     } else if (ball.y >= PITCH.goalBottom - ball.r && ball.y <= PITCH.goalBottom + 14 && Math.abs(ball.x - PITCH.right) < 14) {
       post = true;
       ball.y = PITCH.goalBottom + ball.r;
-      ball.vy = Math.abs(ball.vy) * BALL.bounce;
-      ball.vx = -Math.abs(ball.vx) * BALL.bounce;
+      ball.vy = Math.abs(ball.vy) * 0.62 + 35;
+      ball.vx = -Math.abs(ball.vx) * 0.55 - 55;
+      ball.loftV = Math.max(ball.loftV, 6);
+      ball.curve *= 0.3;
       bounced = true;
     } else {
       ball.x = PITCH.right - ball.r;
       ball.vx = -Math.abs(ball.vx) * BALL.bounce;
+      ball.vy *= 0.92;
       bounced = true;
     }
   }

@@ -156,8 +156,8 @@ function handleActions(state, input, audio) {
       handleConfirm(state, audio);
     } else if (a.type === 'pass') {
       if (state.match.phase === 'playing' && controlled && state.ball.owner === controlled.id) {
-        tryPass(state, controlled, 0, 0, audio, false);
-        pushTicker(state, 'pass');
+        const ok = tryPass(state, controlled, 0, 0, audio, false);
+        if (ok) pushTicker(state, 'pass');
       }
     } else if (a.type === 'click') {
       if (state.match.phase === 'title') {
@@ -172,15 +172,15 @@ function handleActions(state, input, audio) {
           const mate = nearestTeammateToPoint(state, controlled, a.x, a.y, 170);
           const forward = controlled.team === 'home' ? a.x > PITCH.midX : a.x < PITCH.midX;
           if (mate) {
-            tryPass(state, controlled, mate.x, mate.y, audio, true);
-            pushTicker(state, 'pass');
+            const ok = tryPass(state, controlled, mate.x, mate.y, audio, true);
+            if (ok) pushTicker(state, 'pass');
           } else if (forward) {
             const d = dist(controlled.x, controlled.y, a.x, a.y);
             fireShotAt(state, controlled, a.x, a.y, clamp(d / 620, 0.35, 0.92), audio);
             pushTicker(state, 'shot');
           } else {
-            tryPass(state, controlled, a.x, a.y, audio, true);
-            pushTicker(state, 'pass');
+            const ok = tryPass(state, controlled, a.x, a.y, audio, true);
+            if (ok) pushTicker(state, 'pass');
           }
         } else {
           // switch to nearest player to click/ball

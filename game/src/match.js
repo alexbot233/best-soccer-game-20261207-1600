@@ -1,4 +1,5 @@
 // Match state machine: kickoff, play, goal celebration, halftime, full-time, and stats.
+// Owns the clock, score, possession/shots/passes tracking, and commentary ticker.
 
 import { MATCH, PITCH, TEAM_HOME, TEAM_AWAY } from './config.js';
 import { resetPositions, playersOf, getPlayerById } from './entities.js';
@@ -17,11 +18,13 @@ const COMMENTARY = {
     'Umpan rapi mengalir!',
     'Sentuhan satu-dua yang manis!',
     'Bola diputar, cari celah!',
+    'Operan terukur, ruang terbuka!',
   ],
   shot: [
     'Tendangan keras ke gawang!',
     'Dilepas! Penonton menahan napas!',
     'Shooting! Kiper siap-siap!',
+    'Percobaan berani ke arah gawang!',
   ],
   goalHome: [
     'GOOOL! RW 04 Merah merobek jala!',
@@ -35,6 +38,7 @@ const COMMENTARY = {
   ],
   save: [
     'Kiper sigap! Diselamatkan!',
+    'Refleks bagus! Bola masih aman.',
   ],
   halftime: [
     'Babak pertama usai. Saatnya minum es teh!',
@@ -51,6 +55,7 @@ const COMMENTARY = {
   tackle: [
     'Sapuan bersih! Bola direbut.',
     'Duel keras, bola pindah kaki!',
+    'Tekel tepat waktu, serangan diputus!',
   ],
 };
 
@@ -73,7 +78,8 @@ export function createMatchState() {
       scoreHome: 0,
       scoreAway: 0,
       shots: { home: 0, away: 0 },
-      possession: { home: 0, away: 0 }, // frames/ticks accumulated
+      passes: { home: 0, away: 0 },
+      possession: { home: 0, away: 0 }, // seconds of credited possession
       goals: [], // {half, minute, team}
     },
     rng: createRandom(20261207),
@@ -89,7 +95,7 @@ export function matchMinute(state) {
 
 export function matchClockLabel(state) {
   const mins = matchMinute(state);
-  return `${String(mins).padStart(2,'0')}:00`;
+  return `${String(mins).padStart(2, '0')}:00`;
 }
 
 /** Reset everyone to formation and put the kicking team's CM on the centre spot. */
@@ -102,27 +108,36 @@ export function placeKickoff(state, kickTeam) {
   cm.y = PITCH.midY;
   cm.vx = 0;
   cm.vy = 0;
-  cm.facing = kickTeam === 'home' ? 0 : Math.PI;
+  cm.facing = attacksRight(state, kickTeam) ? 0 : Math.PI;
   cm.kickCooldown = 0;
   state.ball.lastTouchTeam = kickTeam;
   state.ball.lastTouchPlayer = cm.id;
   state.ball.owner = cm.id;
+  state.ball.vx = 0;
+  state.ball.vy = 0;
+  state.ball.loft = 0;
+  state.ball.loftV = 0;
+  state.ball.curve = 0;
   attachBallToPlayer(state.ball, cm);
 }
 
 export function resetMatch(state) {
   const m = state.match;
   m.phase = 'kickoff';
+  m.prevPhase = 'kickoff';
   m.half = 1;
   m.clock = 0;
   m.stats.scoreHome = 0;
   m.stats.scoreAway = 0;
   m.stats.shots.home = 0;
   m.stats.shots.away = 0;
+  m.stats.passes.home = 0;
+  m.stats.passes.away = 0;
   m.stats.possession.home = 0;
   m.stats.possession.away = 0;
   m.stats.goals = [];
   m.ticker.length = 0;
+  m.tickerTimer = 2.2;
   m.tickerCurrent = pick(m.rng, COMMENTARY.kickoff);
   m.message = 'KICKOFF!';
   m.messageTimer = 1.5;
@@ -142,9 +157,11 @@ export function startSecondHalf(state) {
   m.message = 'BABAK KEDUA!';
   m.messageTimer = 1.5;
   m.tickerCurrent = pick(m.rng, COMMENTARY.secondHalf);
+  m.tickerTimer = 2.5;
   flipSides(state);
   placeKickoff(state, 'away');
-  const homeCm = playersOf(state, 'home').find(p => p.role === 'CM');
+  // Keep human in control of the central midfielder after the side switch.
+  const homeCm = playersOf(state, 'home').find(p => p.role === 'CM') || playersOf(state, 'home')[3];
   if (homeCm) state.controlledId = homeCm.id;
 }
 
@@ -153,6 +170,7 @@ export function scoreGoal(state, scoringTeam, fx, audio) {
   if (m.phase !== 'playing' && m.phase !== 'kickoff') return;
   m.phase = 'goal';
   m.goalTeam = scoringTeam;
+  m.goalScorer = state.ball.lastTouchPlayer || null;
   m.message = 'GOOOL!';
   m.messageTimer = MATCH.goalPause;
   if (scoringTeam === 'home') {
@@ -162,8 +180,9 @@ export function scoreGoal(state, scoringTeam, fx, audio) {
     m.stats.scoreAway += 1;
     m.tickerCurrent = pick(m.rng, COMMENTARY.goalAway);
   }
+  m.tickerTimer = 3.0;
   m.stats.goals.push({ half: m.half, minute: matchMinute(m), team: scoringTeam });
-  // fx
+  // Goal fx at the goal that was scored INTO.
   const gx = attackGoalX(state, scoringTeam);
   triggerGoalFx(fx, gx, PITCH.midY);
   if (audio) audio.goal();
@@ -171,11 +190,12 @@ export function scoreGoal(state, scoringTeam, fx, audio) {
 
 export function updateMatch(state, dt, fx, audio) {
   const m = state.match;
-  // ticker timing
+
+  // Advance commentary ticker.
   m.tickerTimer -= dt;
   if (m.tickerTimer <= 0 && m.ticker.length > 0) {
     m.tickerCurrent = m.ticker.shift();
-    m.tickerTimer = 3.5;
+    m.tickerTimer = 3.2;
   }
 
   if (m.messageTimer > 0) m.messageTimer -= dt;
@@ -183,69 +203,84 @@ export function updateMatch(state, dt, fx, audio) {
   switch (m.phase) {
     case 'title':
       return 'title';
+
     case 'kickoff':
-      // short delay then play
+      // Short delay then release the ball into play.
       if (m.messageTimer <= 0) {
         m.phase = 'playing';
         m.message = '';
         if (audio) audio.whistle(1);
       }
-      return 'playing-setup';
+      return 'kickoff';
+
     case 'playing': {
       m.clock += dt;
-      // possession tracking
-      const owner = state.ball.owner ? getPlayerById(state, state.ball.owner) : null;
-      if (owner) {
-        m.stats.possession[owner.team] += dt;
-      } else {
-        // loose ball: credit by territory slightly
-        const homeRight = attacksRight(state, 'home');
-        const homeSide = homeRight ? state.ball.x > PITCH.midX : state.ball.x < PITCH.midX;
-        if (homeSide) m.stats.possession.home += dt * 0.2;
-        else m.stats.possession.away += dt * 0.2;
-      }
+      creditPossession(state, dt);
 
+      // End of half / full time.
       if (m.clock >= MATCH.halfSeconds) {
+        m.clock = MATCH.halfSeconds;
         if (m.half === 1) {
           m.phase = 'halftime';
           m.message = 'TURUN MINUM!';
           m.messageTimer = MATCH.halftimePause;
           m.tickerCurrent = pick(m.rng, COMMENTARY.halftime);
+          m.tickerTimer = 3.5;
           if (audio) audio.whistle(2);
         } else {
           m.phase = 'fulltime';
           m.message = 'FULL TIME!';
           m.messageTimer = 999;
           m.tickerCurrent = pick(m.rng, COMMENTARY.fulltime);
+          m.tickerTimer = 99;
           if (audio) audio.whistle(3);
         }
       }
       return 'playing';
     }
+
     case 'goal':
+      // After celebration, concede team restarts from center.
       if (m.messageTimer <= 0) {
-        // The conceding team restarts the match.
         const conceding = m.goalTeam === 'home' ? 'away' : 'home';
         placeKickoff(state, conceding);
-        const homeNearest = playersOf(state, 'home').find(p => p.role === 'CM') || playersOf(state, 'home')[3];
-        if (homeNearest) state.controlledId = homeNearest.id;
+        const homeCm = playersOf(state, 'home').find(p => p.role === 'CM') || playersOf(state, 'home')[3];
+        if (homeCm) state.controlledId = homeCm.id;
         m.phase = 'kickoff';
         m.message = 'KICKOFF!';
         m.messageTimer = 0.9;
       }
       return 'goal';
+
     case 'halftime':
       if (m.messageTimer <= 0) {
         startSecondHalf(state);
       }
       return 'halftime';
+
     case 'fulltime':
       return 'fulltime';
+
     case 'paused':
       return 'paused';
+
     default:
       return m.phase;
   }
+}
+
+function creditPossession(state, dt) {
+  const m = state.match;
+  const owner = state.ball.owner ? getPlayerById(state, state.ball.owner) : null;
+  if (owner) {
+    m.stats.possession[owner.team] += dt;
+    return;
+  }
+  // Loose ball: give a small credit to the side currently in the attacking half.
+  const homeRight = attacksRight(state, 'home');
+  const homeSide = homeRight ? state.ball.x > PITCH.midX : state.ball.x < PITCH.midX;
+  if (homeSide) m.stats.possession.home += dt * 0.25;
+  else m.stats.possession.away += dt * 0.25;
 }
 
 export function pushTicker(state, kind) {
@@ -253,7 +288,7 @@ export function pushTicker(state, kind) {
   const lines = COMMENTARY[kind];
   if (!lines) return;
   m.ticker.push(pick(m.rng, lines));
-  // keep it short
+  // Keep the queue short so commentary stays fresh.
   if (m.ticker.length > 4) m.ticker.shift();
 }
 

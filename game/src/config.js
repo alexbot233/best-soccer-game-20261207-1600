@@ -78,35 +78,35 @@ export const MATCH = {
 
 export const PLAYER = {
   radius: 14,
-  speed: 172,
-  sprintSpeed: 268,
-  aiSpeed: 148,
-  aiSprintSpeed: 212,
+  speed: 178,
+  sprintSpeed: 252,
+  aiSpeed: 154,
+  aiSprintSpeed: 224,
   staminaMax: 100,
-  staminaDrain: 21,   // per second while sprinting
-  staminaRegen: 19,   // per second while not sprinting
-  staminaMinToSprint: 12,
+  staminaDrain: 17,   // per second while sprinting (enough to matter, not punitive)
+  staminaRegen: 20,   // per second while not sprinting
+  staminaMinToSprint: 10,
   controlRadius: 22,  // how close to control ball
   pickRadius: 120,    // auto-switch proximity
 };
 
 export const BALL = {
   radius: 8,
-  friction: 0.986,
+  friction: 0.987,
   groundFriction: 0.992,
   maxSpeed: 780,
-  passSpeed: 440,
-  shotSpeedMin: 380,
-  shotSpeedMax: 940,
-  loftDecay: 0.945,
+  passSpeed: 470,      // crisp ground pass that travels but can be received
+  shotSpeedMin: 360,
+  shotSpeedMax: 930,
+  loftDecay: 0.948,    // airborne drag (slightly lighter so lofted shots carry)
   bounce: 0.58,
 };
 
 export const SHOT = {
-  chargeRate: 1.05,   // full charge in ~0.95s
-  powerCurve: 1.55,   // low charge is a placed shot, full charge explodes
-  minLoft: 2,
-  maxLoft: 16,
+  chargeRate: 0.92,   // full charge in ~1.1s (readable windup)
+  powerCurve: 1.6,    // low charge is a placed shot, full charge explodes
+  minLoft: 1.5,
+  maxLoft: 17,
 };
 
 export const CROWD = {

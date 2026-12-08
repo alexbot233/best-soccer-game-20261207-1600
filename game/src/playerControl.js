@@ -203,6 +203,9 @@ export function tryPass(state, passer, targetX, targetY, audio, isClick = false)
   passer.kickCooldown = 0.2;
   state.lastPasser = passer.id;
   state.passFlash = 0.2;
+  if (state.match?.stats?.passes?.[passer.team] !== undefined) {
+    state.match.stats.passes[passer.team] += 1;
+  }
   if (audio) audio.kick(0.35);
   return true;
 }
